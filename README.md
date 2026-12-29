@@ -149,23 +149,3 @@ Badger 打开时会按选项值预先占位 value log 与 memtable 文件，实�
 直接从剪贴板粘贴真正的 AVIF 时，后端会返回 `400 无法识别的图片`。
 
 前端仍是同一套 `app.js` 界面，只是把 `core.js` 换成 [`web/api.js`](web/api.js)，所有调用改成 HTTP 请求。
-
-## 开发
-
-```bash
-go vet ./...
-go test ./...
-```
-
-## 发布
-
-推送 `v` 开头的附注 tag 即触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)：
-先跑格式检查、`go vet`、单元测试，再交叉编译 linux / darwin / windows × amd64 / arm64 六个单文件二进制，
-附上 `checksums.txt` 发布到 GitHub Release。
-
-```bash
-git tag -a v0.1.0 -m "首个版本" -m "- 一句话说明这次改了什么"
-git push origin v0.1.0
-```
-
-tag 的附注正文会原样作为 Release 说明，所以版本变化写在附注里就够了；没写附注的轻量 tag 则回退成 GitHub 自动生成的说明。
