@@ -95,11 +95,20 @@ jobs:
           set -euo pipefail
           tag="${{ github.event.inputs.tag || github.ref_name }}"
           version="${tag#v}"
+          # 架构名按各平台习惯：Windows 用 x64，Linux 与 macOS 沿用 Go、Debian、Docker 通用的 amd64。
+          # 仅影响产物文件名，GOARCH 仍保留真值供编译器使用。
+          arch="$GOARCH"
+          if [ "$GOOS" = "windows" ]; then
+            case "$GOARCH" in
+              amd64) arch="x64" ;;
+              386)   arch="x86" ;;
+            esac
+          fi
           ext=""
           if [ "$GOOS" = "windows" ]; then
             ext=".exe"
           fi
-          out="localpixseek_${version}_${GOOS}_${GOARCH}${ext}"
+          out="localpixseek_${version}_${GOOS}_${arch}${ext}"
           mkdir -p dist
           go build -trimpath -ldflags="-s -w -buildid=" -o "dist/${out}" ./cmd/server
           ls -lh "dist/${out}"
@@ -135,39 +144,57 @@ jobs:
           sha256sum localpixseek_* > checksums.txt
           cat checksums.txt
 
-      # 发布说明直接取 tag 的附注原文；tag 没写附注时交给 GitHub 自动生成。
-      - name: 发布到 GitHub Release
+      # 标题用「仓库名-tag」，与静态网页版一致；说明取 tag 附注原文，再由 GitHub 追加自动生成的变更记录。
+      - name: 解析发布标题与说明
+        id: meta
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          if ! git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null; then
+            echo "::error::tag $TAG 不存在，请先推送该 tag"
+            exit 1
+          fi
+          echo "title=${REPO#*/}-$TAG" >> "$GITHUB_OUTPUT"
+          case "$TAG" in
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
 
           # 轻量 tag 的 %(contents) 只会吐出提交说明，所以先确认是附注 tag
-          if [ "$(git cat-file -t "$tag")" = "tag" ]; then
-            git tag -l --format='%(contents)' "$tag" > notes.md
+          if [ "$(git cat-file -t "$TAG")" = "tag" ]; then
+            git tag -l --format='%(contents)' "$TAG" > notes.raw
           fi
-          if [ -s notes.md ]; then
-            echo "发布说明使用 tag 附注："
-            notes=(--notes-file notes.md)
+          msg=""
+          if [ -s notes.raw ]; then
+            msg="$(cat notes.raw)"
+            # 去掉尾部空白，避免说明末尾拖出空行
+            msg="${msg%"${msg##*[![:space:]]}"}"
+          fi
+          # 消息只有 tag 名本身时视为没有附注
+          if [ -n "$msg" ] && [ "$msg" != "$TAG" ]; then
+            printf '%s\n' "$msg" > notes.md
+            echo "path=notes.md" >> "$GITHUB_OUTPUT"
+            echo "已从 tag 附注读取说明（$(wc -c < notes.md) 字节）"
           else
-            echo "tag 没有附注，发布说明改为自动生成"
-            rm -f notes.md
-            notes=(--generate-notes)
+            rm -f notes.raw
+            echo "path=" >> "$GITHUB_OUTPUT"
+            echo "tag 无附注，说明仅使用自动生成的内容"
           fi
 
-          assets=(dist/checksums.txt)
-          for f in dist/localpixseek_*; do
-            assets+=("$f")
-          done
-
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Release 已存在，更新说明并覆盖产物"
-            if [ "${notes[0]}" = "--notes-file" ]; then
-              gh release edit "$tag" "${notes[@]}"
-            fi
-            gh release upload "$tag" "${assets[@]}" --clobber
-          else
-            gh release create "$tag" "${assets[@]}" "${notes[@]}" --verify-tag
-          fi
+      # 附注有内容时作为说明正文，generate_release_notes 会在其后追加 GitHub 自动生成的变更记录与
+      # Full Changelog 尾注；附注为空则只保留自动生成部分。已存在的 Release 会被就地更新。
+      - name: 发布到 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: ${{ steps.meta.outputs.title }}
+          body_path: ${{ steps.meta.outputs.path }}
+          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          files: |
+            dist/checksums.txt
+            dist/localpixseek_*
+          fail_on_unmatched_files: true
