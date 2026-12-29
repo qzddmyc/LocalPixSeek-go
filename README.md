@@ -3,11 +3,11 @@
 本地以图搜图 / 以文搜图服务，Go 单文件可执行版。
 
 由 [LocalPixSeek-static_web](https://github.com/qzddmyc/LocalPixSeek-static_web)（纯前端 IndexedDB 版）改写而来：
-向量计算从浏览器搬到服务端，存储从 IndexedDB 换成文件系统，前端页面用 `go:embed` 编进二进制。
+向量计算从浏览器搬到服务端，存储从 IndexedDB 换成一个 Badger 库，前端页面用 `go:embed` 编进二进制。
 
 ## 启动
 
-需要 Go 1.23+。
+需要 Go 1.24+。
 
 ```bash
 go run ./cmd/server
@@ -22,7 +22,7 @@ go build -o localpixseek.exe ./cmd/server
 ./localpixseek.exe
 ```
 
-首次运行会在工作目录下自动创建 `images/`（图片库）与 `data/`（索引与描述）。
+首次运行会在工作目录下自动创建 `data/`，图片字节、两份索引和描述全部存在这个 Badger 库里。
 
 ## 环境变量
 
@@ -30,8 +30,9 @@ go build -o localpixseek.exe ./cmd/server
 | --- | --- | --- |
 | `LOCALPIXSEEK_HOST` | `127.0.0.1` | 监听地址 |
 | `LOCALPIXSEEK_PORT` | `8617` | 监听端口 |
-| `LOCALPIXSEEK_LIBRARY` | `./images` | 图片库目录 |
-| `LOCALPIXSEEK_DATA` | `./data` | 索引 / 描述目录 |
+| `LOCALPIXSEEK_DATA` | `./data` | Badger 存储目录（图片 + 索引 + 描述） |
+
+同一个存储目录同一时刻只能被一个进程打开，第二个实例会直接报错退出。
 
 ## 目录
 
@@ -42,23 +43,44 @@ go build -o localpixseek.exe ./cmd/server
 │   ├── encoder.go            图片 → 80 维 Lab 直方图向量 → int8 base64
 │   ├── textencoder.go        描述文本 → 128 维特征哈希向量 → int8 base64
 │   ├── generate.go           演示图生成（mulberry32 伪随机 → PNG）
-│   ├── index.go              三份 JSON 文档的结构、加载校验、原子落盘
+│   ├── db.go                 Badger 库：键布局、打开 / 关闭、value log 回收、分批提交
+│   ├── index.go              索引记录结构、加载校验、整份索引的回写
 │   ├── store.go              文件签名、文件名消毒、入库 / 删除同步摘索引
 │   ├── service.go            业务层：图库 / 双索引 / 图搜图 / 文搜图 / 生成图
 │   └── config.go             常量、编码器配置、错误类型
 └── web/                      前端资源（index.html / styles.css / app.js / api.js）
 ```
 
-运行时数据：
+存储布局（都是同一个 Badger 库里的键前缀）：
 
 ```
-images/<文件名>      入库的图片
-data/index.json      图片视觉索引
-data/text-index.json 图片描述的文本索引
-data/descriptions.json 图片描述原文
+m/state        库级元信息（首次打开时写入）
+m/image-index  图片索引元信息（编码器指纹、生成时间、条目数）
+m/text-index   文本索引元信息
+b/<文件名>      图片原始字节
+bi/<文件名>     图片轻量元信息（字节数、写入时间、SHA-1、真实格式）
+h/<sha1>       内容哈希 → 文件名，用于「同内容不同名只存一份」
+iv/<文件名>     一条图片视觉索引
+tv/<文件名>     一条描述文本索引
+d/<文件名>      一条描述原文
 ```
 
-图库以**文件名**为主键：同名同大小同修改时间的文件视为同一张，直接复用已有向量。
+图库以**文件名**为主键，另用 `h/<sha1>` 做内容判重：只要库里已有这份内容，换什么名字上传都会复用已有文件（返回 `reused: true`），同内容只占一份字节；同名但内容不同则追加 hash 后缀。
+列库、判重只看 `bi/*` 与 `h/*`，不必把几十 MB 的图片整个读出来；图片字节走 value log，删除后由后台 GC 定期回收。
+
+备份或迁移整个图库，就是拷贝 `data/` 这一个目录。
+
+### 磁盘占用
+
+Badger 打开时会按选项值预先占位 value log 与 memtable 文件，实测 Windows 上是**真实占用磁盘**（不是稀疏文件），所以这里把默认值调小了：
+
+| 选项 | 默认 | 本版本 | 打开时占位 |
+| --- | --- | --- | --- |
+| `ValueLogFileSize` | 1GB | 64MB | 约 128MB |
+| `MemTableSize` | 64MB | 32MB | 约 64MB |
+| `BlockCacheSize` | 256MB | 32MB | 内存 |
+
+空库打开约 192MB，关闭时按实际写入量收缩；删掉图片后旧的 value log 由每 5 分钟一次的 GC 回收，磁盘占用随之下降。
 
 ## HTTP API
 
@@ -111,8 +133,9 @@ data/descriptions.json 图片描述原文
 
 | | static_web | 本版本 |
 | --- | --- | --- |
-| 存储 | IndexedDB | 文件系统（`images/` + `data/*.json`） |
-| 主键 | 内容 SHA-1 | 文件名 + 大小 + mtime |
+| 存储 | IndexedDB | BadgerDB 单库（`data/`） |
+| 主键 | 内容 SHA-1 | 文件名（同名按 SHA-1 判重） |
+| 判重 | 内容哈希 | 内容哈希（`h/<sha1>` 索引） |
 | 向量计算 | 浏览器 Canvas | 服务端 `image` 包 |
 | 重采样 | Canvas 默认 | 双线性 |
 | EXIF 归正 | 有 | 无 |

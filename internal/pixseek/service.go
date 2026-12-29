@@ -3,44 +3,47 @@ package pixseek
 import (
 	"math"
 	"net/url"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/dgraph-io/badger/v4"
 )
 
 /* ------------------------------------------------------------------ 服务 */
 
-// Service 把图库目录与索引目录包成一组可直接给 HTTP 层调用的方法。
+// Service 把 Badger 库包成一组可直接给 HTTP 层调用的方法。
 //
-// 图库目录只放图片文件，索引目录放三份 JSON：图片索引、文本索引、描述。
-// 这样图库始终是干净的「只有图片」，备份图片不需要带上索引。
+// 图片字节、图片索引、文本索引、描述全都只存在这个库里，
+// 所以「备份图库」就是拷贝一个目录。
 type Service struct {
-	LibraryDir string
-	DataDir    string
+	// DB 是所有数据的唯一存放处；Dir 是界面上展示的存储位置。
+	DB *DB
 
 	mu   sync.Mutex
 	job  IndexJob
 	done chan struct{}
 }
 
-// NewService 建一个服务实例并确保两个目录存在。
-func NewService(libraryDir, dataDir string) (*Service, error) {
-	service := &Service{LibraryDir: libraryDir, DataDir: dataDir, job: IndexJob{Phase: "idle"}}
-	if err := EnsureDir(libraryDir); err != nil {
+// NewService 打开（必要时创建）存储目录。
+//
+// 同一个目录同一时刻只能被一个实例打开，第二个实例会在打开时失败。
+func NewService(dataDir string) (*Service, error) {
+	db, err := OpenDatabase(dataDir)
+	if err != nil {
 		return nil, err
 	}
-	if err := EnsureDir(dataDir); err != nil {
-		return nil, err
-	}
-	return service, nil
+	return &Service{DB: db, job: IndexJob{Phase: "idle"}}, nil
 }
 
-// EnsureDir 建目录（已存在不算错）。
-func EnsureDir(dir string) error {
-	return os.MkdirAll(dir, 0o755)
+// Close 关闭存储；已提交的数据不需要额外刷盘。
+func (s *Service) Close() error {
+	if s == nil {
+		return nil
+	}
+	return s.DB.Close()
 }
 
 /* ------------------------------------------------------------- 索引任务 */
@@ -171,17 +174,17 @@ func (s *Service) IndexProgress() IndexJob {
 //
 // 图片签名没变就复用已有向量，签名变了或新图才重新编码；
 // 描述签名没变也同样复用，没有描述的图不进文本索引。
-// 两份索引一起落盘，图库里已删掉的图片留下的孤儿条目会被一并清掉。
+// 两份索引一起写回，图库里已删掉的图片留下的孤儿条目会被一并清掉。
 func (s *Service) BuildIndex(report func(IndexProgress)) (IndexResult, error) {
 	startedAt := time.Now()
 	if report == nil {
 		report = func(IndexProgress) {}
 	}
 
-	files := ListLibraryFiles(s.LibraryDir)
-	previous, previousInfo := LoadImageIndex(ImageIndexPath(s.DataDir))
-	previousText, previousTextInfo := LoadTextIndex(TextIndexPath(s.DataDir))
-	descriptions := LoadDescriptions(DescriptionPath(s.DataDir))
+	files := ListLibraryFiles(s.DB)
+	previous, previousInfo := LoadImageIndex(s.DB)
+	previousText, previousTextInfo := LoadTextIndex(s.DB)
+	descriptions := LoadDescriptions(s.DB)
 
 	previousByFile := make(map[string]IndexEntry, len(previous.Entries))
 	if previousInfo.Compatible {
@@ -205,8 +208,8 @@ func (s *Service) BuildIndex(report func(IndexProgress)) (IndexResult, error) {
 
 	for index, file := range files {
 		stepBase := index * 2
-		data, err := os.ReadFile(filepath.Join(s.LibraryDir, file.File))
-		if err != nil {
+		data, _, found := ReadImageBytes(s.DB, file.File)
+		if !found {
 			skipped++
 			textSkipped++
 			report(IndexProgress{Phase: "skip", Done: stepBase + 2, Total: total, File: file.File})
@@ -237,7 +240,7 @@ func (s *Service) BuildIndex(report func(IndexProgress)) (IndexResult, error) {
 			report(IndexProgress{Phase: "encode", Done: stepBase + 1, Total: total, File: file.File})
 		}
 
-		description := descriptions.Entries[file.File].Text
+		description := descriptions[file.File].Text
 		entry, hasEntry := textEntryFor(file.File, description)
 		cachedText, textOK := previousTextByFile[file.File]
 		if !hasEntry {
@@ -257,28 +260,6 @@ func (s *Service) BuildIndex(report func(IndexProgress)) (IndexResult, error) {
 		}
 	}
 
-	kept := make(map[string]bool, len(nextEntries))
-	for _, entry := range nextEntries {
-		kept[entry.File] = true
-	}
-	removed := make([]string, 0)
-	for _, entry := range previous.Entries {
-		if !kept[entry.File] {
-			removed = append(removed, entry.File)
-		}
-	}
-
-	keptText := make(map[string]bool, len(nextTextEntries))
-	for _, entry := range nextTextEntries {
-		keptText[entry.File] = true
-	}
-	removedText := make([]string, 0)
-	for _, entry := range previousText.Entries {
-		if !keptText[entry.File] {
-			removedText = append(removedText, entry.File)
-		}
-	}
-
 	var builtAt *string
 	if len(nextEntries) > 0 {
 		stamp := nowISO()
@@ -290,24 +271,8 @@ func (s *Service) BuildIndex(report func(IndexProgress)) (IndexResult, error) {
 		textBuiltAt = &stamp
 	}
 
-	imageDoc := IndexDoc{
-		Schema:  IndexSchema,
-		Encoder: IndexEncoder{ID: EncoderID, Dim: VectorDim, Config: EncoderConfigV1()},
-		BuiltAt: builtAt,
-		Count:   len(nextEntries),
-		Entries: nextEntries,
-	}
-	textDoc := TextIndexDoc{
-		Schema:  IndexSchema,
-		Encoder: TextEncoderMeta{ID: TextEncoderID, Dim: TextDim, Config: TextEncoderConfigV1()},
-		BuiltAt: textBuiltAt,
-		Count:   len(nextTextEntries),
-		Entries: nextTextEntries,
-	}
-	if err := WriteJSONAtomic(ImageIndexPath(s.DataDir), imageDoc); err != nil {
-		return IndexResult{}, err
-	}
-	if err := WriteJSONAtomic(TextIndexPath(s.DataDir), textDoc); err != nil {
+	removed, removedText, err := s.syncIndexes(nextEntries, nextTextEntries, builtAt, textBuiltAt)
+	if err != nil {
 		return IndexResult{}, err
 	}
 
@@ -384,10 +349,10 @@ type ImageItem struct {
 //
 // `stale` 表示索引里的向量与磁盘上的文件已经对不上（文件被改过），需要重建。
 func (s *Service) Images() []ImageItem {
-	files := ListLibraryFiles(s.LibraryDir)
-	loaded, loadedInfo := LoadImageIndex(ImageIndexPath(s.DataDir))
-	textLoaded, textInfo := LoadTextIndex(TextIndexPath(s.DataDir))
-	descriptions := LoadDescriptions(DescriptionPath(s.DataDir))
+	files := ListLibraryFiles(s.DB)
+	loaded, loadedInfo := LoadImageIndex(s.DB)
+	textLoaded, textInfo := LoadTextIndex(s.DB)
+	descriptions := LoadDescriptions(s.DB)
 
 	indexedByFile := make(map[string]IndexEntry, len(loaded.Entries))
 	if loadedInfo.Compatible {
@@ -406,7 +371,7 @@ func (s *Service) Images() []ImageItem {
 	for _, file := range files {
 		entry, indexed := indexedByFile[file.File]
 		textEntry, textIndexed := textByFile[file.File]
-		description := descriptions.Entries[file.File]
+		description := descriptions[file.File]
 
 		item := ImageItem{
 			ID:          file.File,
@@ -458,15 +423,15 @@ type SaveImageResult struct {
 	Description string `json:"description"`
 }
 
-// SaveLibraryImage 存一张图进图库，并把描述一起落盘。
+// SaveLibraryImage 存一张图进图库，并把描述一起写进去。
 //
-// 描述不进图片文件本身（不改字节、不影响判重），单独记在 descriptions.json 里。
+// 描述不掺进图片字节（不影响判重），单独记成一条 d/<file> 记录。
 func (s *Service) SaveLibraryImage(data []byte, name, description string) (SaveImageResult, error) {
 	if int64(len(data)) > DefaultMaxBytes {
 		return SaveImageResult{}, statusErr(413, "图片超过 %dMB 上限", DefaultMaxBytes/1024/1024)
 	}
 	trimmedDescription := NormalizeDisplay(description)
-	saved, err := SaveLibraryImage(s.LibraryDir, data, name)
+	saved, err := SaveLibraryImage(s.DB, data, name)
 	if err != nil {
 		return SaveImageResult{}, err
 	}
@@ -497,13 +462,13 @@ type DescribeResult struct {
 
 // DescribeImage 改一张图的描述；传空串即清除描述。
 //
-// 只动 descriptions.json，不碰索引 —— 文本索引由 BuildIndex 同步。
+// 只动 d/<file> 这一条记录，不碰索引 —— 文本索引由 BuildIndex 同步。
 func (s *Service) DescribeImage(file, text string) (DescribeResult, error) {
 	safe := SafeFileName(file)
 	if safe == "" || !IsLibraryFileName(safe) {
 		return DescribeResult{}, statusErr(400, "非法的文件名：%s", file)
 	}
-	if _, err := os.Stat(filepath.Join(s.LibraryDir, safe)); err != nil {
+	if _, found := existingImage(s.DB, safe); !found {
 		return DescribeResult{}, statusErr(404, "图片不存在：%s", safe)
 	}
 	description, changed, err := s.setDescription(safe, NormalizeDisplay(text))
@@ -513,21 +478,21 @@ func (s *Service) DescribeImage(file, text string) (DescribeResult, error) {
 	return DescribeResult{OK: 1, ID: safe, Description: description, Changed: changed}, nil
 }
 
-// setDescription 写入描述并回读落盘后的文本；changed 表示这次是否真的改了内容。
+// setDescription 写入描述并返回本次是否真的改了内容。
 //
-// 描述内容没变就不落盘，避免每次重传同一张图都改写 descriptions.json。
+// 内容没变就不写，避免每次重传同一张图都动一次存储。
 func (s *Service) setDescription(file, text string) (string, bool, error) {
-	doc := LoadDescriptions(DescriptionPath(s.DataDir))
-	if existing, ok := doc.Entries[file]; ok && existing.Text == text {
+	existing, found := GetDescription(s.DB, file)
+	if found && existing.Text == text {
 		return existing.Text, false, nil
 	}
-	if text == "" {
-		delete(doc.Entries, file)
-	} else {
-		doc.Entries[file] = DescriptionEntry{Text: text, UpdatedAt: nowISO()}
-	}
-	if err := WriteDescriptions(DescriptionPath(s.DataDir), doc); err != nil {
-		return "", false, err
+	if err := s.DB.store.Update(func(txn *badger.Txn) error {
+		if text == "" {
+			return txn.Delete(descEntryKey(file))
+		}
+		return putJSON(txn, descEntryKey(file), DescriptionEntry{Text: text, UpdatedAt: nowISO()})
+	}); err != nil {
+		return "", false, statusErr(500, "保存描述失败：%v", err)
 	}
 	return text, true, nil
 }
@@ -544,11 +509,11 @@ type DeleteResult struct {
 //
 // 孤儿条目如果不摘，删掉的图仍会出现在检索结果里（指向一个 404 地址）。
 func (s *Service) DeleteImage(file string) (DeleteResult, error) {
-	safe, err := DeleteLibraryImage(s.LibraryDir, s.DataDir, file)
+	safe, err := DeleteLibraryImage(s.DB, file)
 	if err != nil {
 		return DeleteResult{}, err
 	}
-	return DeleteResult{OK: 1, ID: safe, Name: safe, IndexFile: ImageIndexPath(s.DataDir)}, nil
+	return DeleteResult{OK: 1, ID: safe, Name: safe, IndexFile: ImageIndexLocation}, nil
 }
 
 /* -------------------------------------------------------------- 演示图 */
@@ -578,7 +543,7 @@ func (s *Service) GenerateTestImage(seed, hue, size any) (GenerateResult, error)
 		return GenerateResult{}, err
 	}
 	name := "generated-" + hex8(params.Seed) + "-" + itoa(params.Hue) + ".png"
-	saved, err := SaveLibraryImage(s.LibraryDir, payload, name)
+	saved, err := SaveLibraryImage(s.DB, payload, name)
 	if err != nil {
 		return GenerateResult{}, err
 	}
@@ -651,7 +616,7 @@ func (s *Service) Search(data []byte, limit *int, minScore *float64) (SearchResu
 		thresholdBase = *minScore
 	}
 
-	loaded, loadedInfo := LoadImageIndex(ImageIndexPath(s.DataDir))
+	loaded, loadedInfo := LoadImageIndex(s.DB)
 	if !loadedInfo.Compatible || len(loaded.Entries) == 0 {
 		reason := loadedInfo.Reason
 		if loadedInfo.Compatible {
@@ -673,7 +638,7 @@ func (s *Service) Search(data []byte, limit *int, minScore *float64) (SearchResu
 
 	// 一次拿到清单，既能判断图片是否还在，又能在命中时按需取图
 	present := make(map[string]bool, len(loaded.Entries))
-	for _, file := range ListLibraryFiles(s.LibraryDir) {
+	for _, file := range ListLibraryFiles(s.DB) {
 		present[file.File] = true
 	}
 
@@ -739,7 +704,7 @@ func (s *Service) Search(data []byte, limit *int, minScore *float64) (SearchResu
 		hits = hits[:takeLimit]
 	}
 
-	descriptions := LoadDescriptions(DescriptionPath(s.DataDir))
+	descriptions := LoadDescriptions(s.DB)
 	picked := make([]ImageHit, 0, len(hits))
 	for _, item := range hits {
 		picked = append(picked, ImageHit{
@@ -750,7 +715,7 @@ func (s *Service) Search(data []byte, limit *int, minScore *float64) (SearchResu
 			Height:      item.height,
 			Weak:        weak,
 			URL:         imageURL(item.file),
-			Description: descriptions.Entries[item.file].Text,
+			Description: descriptions[item.file].Text,
 		})
 	}
 
@@ -814,12 +779,12 @@ func (s *Service) SearchText(text string, limit *int, minScore *float64) (TextSe
 		thresholdBase = *minScore
 	}
 
-	loaded, loadedInfo := LoadTextIndex(TextIndexPath(s.DataDir))
-	descriptions := LoadDescriptions(DescriptionPath(s.DataDir))
-	files := ListLibraryFiles(s.LibraryDir)
+	loaded, loadedInfo := LoadTextIndex(s.DB)
+	descriptions := LoadDescriptions(s.DB)
+	files := ListLibraryFiles(s.DB)
 	skippedNoText := 0
 	for _, file := range files {
-		if descriptions.Entries[file.File].Text == "" {
+		if descriptions[file.File].Text == "" {
 			skippedNoText++
 		}
 	}
@@ -853,7 +818,7 @@ func (s *Service) SearchText(text string, limit *int, minScore *float64) (TextSe
 	}
 	scored := make([]scoredItem, 0, len(loaded.Entries))
 	for _, entry := range loaded.Entries {
-		description := descriptions.Entries[entry.File].Text
+		description := descriptions[entry.File].Text
 		if entry.Signature != TextSignature(description) {
 			continue
 		}
@@ -946,6 +911,8 @@ func (s *Service) SearchText(text string, limit *int, minScore *float64) (TextSe
 /* ---------------------------------------------------------------- 状态 */
 
 // LibraryStatus 是图库的汇总计数。
+//
+// Dir 是数据实际所在的位置（Badger 库目录），界面按「存储」展示。
 type LibraryStatus struct {
 	Count       int    `json:"count"`
 	Indexed     int    `json:"indexed"`
@@ -1012,10 +979,10 @@ type StatusResult struct {
 
 // Status 汇总图库 / 索引 / 文本索引 / 待建 / 过期 / 孤儿条目。
 func (s *Service) Status() StatusResult {
-	files := ListLibraryFiles(s.LibraryDir)
-	loaded, loadedInfo := LoadImageIndex(ImageIndexPath(s.DataDir))
-	textLoaded, textInfo := LoadTextIndex(TextIndexPath(s.DataDir))
-	descriptions := LoadDescriptions(DescriptionPath(s.DataDir))
+	files := ListLibraryFiles(s.DB)
+	loaded, loadedInfo := LoadImageIndex(s.DB)
+	textLoaded, textInfo := LoadTextIndex(s.DB)
+	descriptions := LoadDescriptions(s.DB)
 
 	entryByFile := make(map[string]IndexEntry, len(loaded.Entries))
 	if loadedInfo.Compatible {
@@ -1041,9 +1008,9 @@ func (s *Service) Status() StatusResult {
 			Name:        file.File,
 			Indexed:     indexed,
 			Stale:       indexed && entry.Signature != FileSignature(file.File, file.Bytes, file.MtimeMs),
-			Description: descriptions.Entries[file.File].Text,
+			Description: descriptions[file.File].Text,
 			TextIndexed: textIndexed,
-			TextStale:   textIndexed && textEntry.Signature != TextSignature(descriptions.Entries[file.File].Text),
+			TextStale:   textIndexed && textEntry.Signature != TextSignature(descriptions[file.File].Text),
 		})
 	}
 
@@ -1062,7 +1029,7 @@ func (s *Service) Status() StatusResult {
 
 	library := LibraryStatus{
 		Count: len(state),
-		Dir:   s.LibraryDir,
+		Dir:   s.DB.Dir,
 	}
 	textPending, textStale := 0, 0
 	for _, item := range state {
@@ -1094,7 +1061,7 @@ func (s *Service) Status() StatusResult {
 			Reason:     nilIfEmpty(loadedInfo.Reason),
 			Encoder:    EncoderID,
 			Dim:        VectorDim,
-			File:       ImageIndexPath(s.DataDir),
+			File:       ImageIndexLocation,
 		},
 		Text: TextIndexStatus{
 			Exists:     textInfo.Exists,
@@ -1105,7 +1072,7 @@ func (s *Service) Status() StatusResult {
 			Encoder:    TextEncoderID,
 			Dim:        TextDim,
 			MaxChars:   TextMaxChars,
-			File:       TextIndexPath(s.DataDir),
+			File:       TextIndexLocation,
 		},
 		Orphan:      orphan,
 		OrphanText:  orphanText,
@@ -1149,6 +1116,11 @@ func nilIfEmpty(text string) *string {
 // nowISO 返回带毫秒的 UTC 时间戳，格式与 JavaScript 的 toISOString 一致。
 func nowISO() string {
 	return time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
+// nowMillis 返回毫秒时间戳，作为图片的写入时间（文件系统时间戳不再参与）。
+func nowMillis() int64 {
+	return time.Now().UnixMilli()
 }
 
 // isoFromMs 把毫秒时间戳转成 ISO 字符串。

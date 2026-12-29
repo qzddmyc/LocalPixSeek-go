@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/qzddmyc/LocalPixSeek-go/internal/pixseek"
 	"github.com/qzddmyc/LocalPixSeek-go/web"
@@ -43,19 +44,23 @@ type app struct {
 }
 
 func main() {
-	libraryDir := envOr("LOCALPIXSEEK_LIBRARY", "./images")
 	dataDir := envOr("LOCALPIXSEEK_DATA", "./data")
 
-	service, err := pixseek.NewService(libraryDir, dataDir)
+	service, err := pixseek.NewService(dataDir)
 	if err != nil {
 		log.Fatalf("初始化服务失败：%v", err)
 	}
+	defer func() {
+		if err := service.Close(); err != nil {
+			log.Printf("关闭存储失败：%v", err)
+		}
+	}()
 	application := &app{service: service}
 
 	address := net.JoinHostPort(envOr("LOCALPIXSEEK_HOST", defaultHost), envOr("LOCALPIXSEEK_PORT", defaultPort))
 	log.Printf("LocalPixSeek 已启动：http://%s", address)
-	log.Printf("图库目录：%s", libraryDir)
-	log.Printf("数据目录：%s", dataDir)
+	log.Printf("存储目录：%s", service.DB.Dir)
+	log.Printf("图片与索引都存在这个 Badger 库里，备份图库就是拷贝这个目录")
 
 	server := &http.Server{Addr: address, Handler: application.routes()}
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -135,15 +140,8 @@ func (a *app) handleImageFile(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	filePath := filepath.Join(a.service.LibraryDir, name)
-	file, err := os.Open(filePath)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || info.IsDir() {
+	data, mtimeMs, found := pixseek.ReadImageBytes(a.service.DB, name)
+	if !found {
 		http.NotFound(w, r)
 		return
 	}
@@ -154,7 +152,7 @@ func (a *app) handleImageFile(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("content-type", contentType)
 	w.Header().Set("cache-control", "public, max-age=60")
-	http.ServeContent(w, r, name, info.ModTime(), file)
+	http.ServeContent(w, r, name, time.UnixMilli(mtimeMs), bytes.NewReader(data))
 }
 
 func (a *app) handleIndex(w http.ResponseWriter, r *http.Request) {

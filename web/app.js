@@ -178,7 +178,8 @@ const renderStatus = (status) => {
   $('stat-stale').textContent = status.library.stale;
 
   $('library-dir').textContent = formatPath(status.library.dir);
-  $('index-file').textContent = formatPath(status.index.file);
+  // 索引位置是库内的键前缀（iv/*、tv/*），不是磁盘路径，按原样展示
+  $('index-file').textContent = status.index.file || '\u2014';
   $('index-count').textContent = status.index.count;
   $('index-text-count').textContent = `${status.text.count} / 已有描述 ${status.library.described} 张`;
   $('index-built').textContent = formatTime(status.index.builtAt);

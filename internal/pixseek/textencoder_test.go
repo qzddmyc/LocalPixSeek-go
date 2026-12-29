@@ -54,7 +54,7 @@ func TestTermsOfCJKAndLatin(t *testing.T) {
 	}
 }
 
-// 词表按字典序排列，让索引文件可读、可 diff。
+// 词表按字典序排列，让落库的文本索引条目可读、可 diff。
 func TestTermsOfIsSorted(t *testing.T) {
 	terms := TermsOf("海报 poster 蓝色 blue")
 	var previous string
