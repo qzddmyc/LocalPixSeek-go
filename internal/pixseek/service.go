@@ -436,9 +436,15 @@ func (s *Service) SaveLibraryImage(data []byte, name, description string) (SaveI
 		return SaveImageResult{}, err
 	}
 
-	stored, _, err := s.setDescription(saved.File, trimmedDescription)
-	if err != nil {
-		return SaveImageResult{}, err
+	// 没带描述就保持原样：判重命中时不能把已有描述清掉，重传同一张图只更新描述
+	stored := trimmedDescription
+	if stored != "" {
+		stored, _, err = s.setDescription(saved.File, trimmedDescription)
+		if err != nil {
+			return SaveImageResult{}, err
+		}
+	} else if existing, found := GetDescription(s.DB, saved.File); found {
+		stored = existing.Text
 	}
 
 	return SaveImageResult{

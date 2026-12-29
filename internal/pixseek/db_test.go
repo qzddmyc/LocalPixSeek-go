@@ -222,6 +222,45 @@ func TestStaleHashPointerIsNotReused(t *testing.T) {
 	}
 }
 
+// 重传同一张图但没带描述时，已有描述必须留着；带了新描述就覆盖。
+func TestReuploadKeepsDescriptionWhenOmitted(t *testing.T) {
+	data := encodePNG(t, 36, 36, color.RGBA{R: 180, G: 60, B: 40, A: 255})
+	db := testDB(t)
+	service := &Service{DB: db}
+
+	first, err := service.SaveLibraryImage(data, "poster.png", "橙色渐变背景图")
+	if err != nil {
+		t.Fatalf("首次入库失败：%v", err)
+	}
+	if first.Description != "橙色渐变背景图" {
+		t.Fatalf("首次入库的描述 = %q，期望“橙色渐变背景图”", first.Description)
+	}
+
+	// 不带描述重传：复用同一份字节，描述原样保留
+	second, err := service.SaveLibraryImage(data, "renamed.png", "")
+	if err != nil {
+		t.Fatalf("无描述重传失败：%v", err)
+	}
+	if !second.Reused || second.Name != first.Name {
+		t.Fatalf("应复用 %q，实际 reused=%v file=%q", first.Name, second.Reused, second.Name)
+	}
+	if second.Description != "橙色渐变背景图" {
+		t.Fatalf("无描述重传后描述 = %q，不该被清掉", second.Description)
+	}
+
+	// 带新描述重传：覆盖旧描述
+	third, err := service.SaveLibraryImage(data, "renamed.png", "橙色方块宣传图")
+	if err != nil {
+		t.Fatalf("带描述重传失败：%v", err)
+	}
+	if third.Description != "橙色方块宣传图" {
+		t.Fatalf("带描述重传后描述 = %q，期望“橙色方块宣传图”", third.Description)
+	}
+	if entry, found := GetDescription(db, third.Name); !found || entry.Text != "橙色方块宣传图" {
+		t.Fatalf("库里的描述 = %+v（found=%v），期望“橙色方块宣传图”", entry, found)
+	}
+}
+
 // 描述写进 d/<file>，重新打开库后仍然读得到。
 func TestDescriptionSurvivesReopen(t *testing.T) {
 	dir := t.TempDir()

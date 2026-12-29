@@ -11,16 +11,17 @@
 /** 描述与查询文字的长度上限，与 pixseek.TextMaxChars 对齐 */
 const TEXT_MAX_CHARS = 512;
 
-/** 解析响应；非 2xx 直接把服务端的中文错误抛给界面层 */
+/** 解析响应；非 2xx 直接把服务端的中文错误抛给界面层。入参可以是 fetch 的 Promise，也可以是已拿到的 Response */
 const readJSON = async (response) => {
+  const res = await response;
   let payload = null;
   try {
-    payload = await response.json();
+    payload = await res.json();
   } catch {
     payload = null;
   }
-  if (!response.ok) {
-    throw new Error(payload?.error ?? `请求失败（HTTP ${response.status}）`);
+  if (!res.ok) {
+    throw new Error(payload?.error ?? `请求失败（HTTP ${res.status}）`);
   }
   return payload;
 };
