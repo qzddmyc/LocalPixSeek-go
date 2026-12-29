@@ -22,7 +22,7 @@ go build -o localpixseek.exe ./cmd/server
 ./localpixseek.exe
 ```
 
-首次运行会在工作目录下自动创建 `data/`，图片字节、两份索引和描述全部存在这个 Badger 库里。
+首次运行会在工作目录下自动创建 `data/badger/`，图片字节、两份索引和描述全部存在这个 Badger 库里。
 
 ## 环境变量
 
@@ -30,7 +30,7 @@ go build -o localpixseek.exe ./cmd/server
 | --- | --- | --- |
 | `LOCALPIXSEEK_HOST` | `127.0.0.1` | 监听地址 |
 | `LOCALPIXSEEK_PORT` | `8617` | 监听端口 |
-| `LOCALPIXSEEK_DATA` | `./data` | Badger 存储目录（图片 + 索引 + 描述） |
+| `LOCALPIXSEEK_DATA` | `./data/badger` | Badger 存储目录（图片 + 索引 + 描述） |
 
 同一个存储目录同一时刻只能被一个进程打开，第二个实例会直接报错退出。
 
@@ -69,7 +69,7 @@ d/<文件名>      一条描述原文
 图库以**文件名**为主键，另用 `h/<sha1>` 做内容判重：只要库里已有这份内容，换什么名字上传都会复用已有文件（返回 `reused: true`），同内容只占一份字节；同名但内容不同则追加 hash 后缀。
 列库、判重只看 `bi/*` 与 `h/*`，不必把几十 MB 的图片整个读出来；图片字节走 value log，删除后由后台 GC 定期回收。
 
-备份或迁移整个图库，就是拷贝 `data/` 这一个目录。
+备份或迁移整个图库，就是拷贝 `data/badger/` 这一个目录。
 
 ### 磁盘占用
 
@@ -134,7 +134,7 @@ Badger 打开时会按选项值预先占位 value log 与 memtable 文件，实�
 
 | | static_web | 本版本 |
 | --- | --- | --- |
-| 存储 | IndexedDB | BadgerDB 单库（`data/`） |
+| 存储 | IndexedDB | BadgerDB 单库（`data/badger/`） |
 | 主键 | 内容 SHA-1 | 文件名（同名按 SHA-1 判重） |
 | 判重 | 内容哈希 | 内容哈希（`h/<sha1>` 索引） |
 | 向量计算 | 浏览器 Canvas | 服务端 `image` 包 |

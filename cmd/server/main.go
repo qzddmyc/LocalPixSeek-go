@@ -44,7 +44,9 @@ type app struct {
 }
 
 func main() {
-	dataDir := envOr("LOCALPIXSEEK_DATA", "./data")
+	// 库目录单独放在 data/badger，data/ 留作图库外层，日后要加导出、快照之类的
+	// 旁路文件时不必挪动 Badger 那一堆文件名固定的文件。
+	dataDir := envOr("LOCALPIXSEEK_DATA", "./data/badger")
 
 	service, err := pixseek.NewService(dataDir)
 	if err != nil {
