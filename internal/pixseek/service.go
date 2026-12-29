@@ -19,7 +19,7 @@ import (
 // 图片字节、图片索引、文本索引、描述全都只存在这个库里，
 // 所以「备份图库」就是拷贝一个目录。
 type Service struct {
-	// DB 是所有数据的唯一存放处；Dir 是界面上展示的存储位置。
+	// DB 是所有数据的唯一存放处；DisplayDir 是界面上展示的存储位置。
 	DB *DB
 
 	mu   sync.Mutex
@@ -918,7 +918,8 @@ func (s *Service) SearchText(text string, limit *int, minScore *float64) (TextSe
 
 // LibraryStatus 是图库的汇总计数。
 //
-// Dir 是数据实际所在的位置（Badger 库目录），界面按「存储」展示。
+// Dir 是数据实际所在的位置（Badger 库目录），展示时用相对工作目录的写法，避免
+// 界面出现一长串绝对路径。
 type LibraryStatus struct {
 	Count       int    `json:"count"`
 	Indexed     int    `json:"indexed"`
@@ -1035,7 +1036,7 @@ func (s *Service) Status() StatusResult {
 
 	library := LibraryStatus{
 		Count: len(state),
-		Dir:   s.DB.Dir,
+		Dir:   s.DB.DisplayDir,
 	}
 	textPending, textStale := 0, 0
 	for _, item := range state {

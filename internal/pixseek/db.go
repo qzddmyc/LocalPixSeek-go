@@ -89,12 +89,27 @@ type dbState struct {
 //
 // 图库就是这个目录本身 —— 备份或迁移整个图库就是拷贝 Dir 这一个目录。
 type DB struct {
-	// Dir 是库目录的绝对路径，界面上原样展示。
-	Dir string
+	// Dir 是库目录的绝对路径；DisplayDir 是界面展示用的路径，通常相对工作目录。
+	Dir        string
+	DisplayDir string
 
 	store *badger.DB
 	stop  chan struct{}
 	wg    sync.WaitGroup
+}
+
+// displayDir 把库目录换成适合展示的写法：位于工作目录之内就用相对路径
+// （如 data/badger），落到别的盘符或工作目录之外才退回绝对路径。
+func displayDir(absolute string) string {
+	wd, err := os.Getwd()
+	if err != nil {
+		return absolute
+	}
+	rel, err := filepath.Rel(wd, absolute)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return absolute
+	}
+	return rel
 }
 
 // OpenDatabase 打开（必要时创建）库目录。
@@ -127,7 +142,7 @@ func OpenDatabase(dir string) (*DB, error) {
 		return nil, statusErr(500, "无法打开存储 %s：%v", absolute, err)
 	}
 
-	instance := &DB{Dir: absolute, store: store, stop: make(chan struct{})}
+	instance := &DB{Dir: absolute, DisplayDir: displayDir(absolute), store: store, stop: make(chan struct{})}
 	if err := instance.initState(); err != nil {
 		_ = store.Close()
 		return nil, err

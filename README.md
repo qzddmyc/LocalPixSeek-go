@@ -101,6 +101,8 @@ Badger 打开时会按选项值预先占位 value log 与 memtable 文件，实�
 
 限制：图片 ≤ 30 MiB（上传 / 检索时为 multipart 开销放宽 2 MiB），JSON 请求体 ≤ 1 MiB，`limit` ≤ 40。
 
+`/api/status` 的 `library.dir` 是相对工作目录的写法（如 `data/badger`），库目录在工作目录之外时才回退成绝对路径。
+
 除静态页面外，响应均为 JSON，错误统一为 `{"error": "..."}`，`cache-control: no-store`。
 
 ## 核心逻辑

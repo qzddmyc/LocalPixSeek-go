@@ -5,6 +5,8 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/dgraph-io/badger/v4"
@@ -258,6 +260,30 @@ func TestReuploadKeepsDescriptionWhenOmitted(t *testing.T) {
 	}
 	if entry, found := GetDescription(db, third.Name); !found || entry.Text != "橙色方块宣传图" {
 		t.Fatalf("库里的描述 = %+v（found=%v），期望“橙色方块宣传图”", entry, found)
+	}
+}
+
+// 界面上「存储」要的是 data/badger 这种写法：工作目录之内取相对路径，
+// 工作目录之外（如临时目录）仍回退成绝对路径，避免出现一串 ..
+func TestDisplayDirPrefersRelativeWithinWorkingDir(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("读取工作目录失败：%v", err)
+	}
+	outside := t.TempDir()
+	if wd, err = filepath.EvalSymlinks(wd); err != nil {
+		t.Fatalf("解析工作目录失败：%v", err)
+	}
+	if outside, err = filepath.EvalSymlinks(outside); err != nil {
+		t.Fatalf("解析临时目录失败：%v", err)
+	}
+
+	inside := filepath.Join(wd, "data", "badger")
+	if got := displayDir(inside); got != filepath.Join("data", "badger") {
+		t.Fatalf("工作目录内的展示路径 = %q，期望 %q", got, filepath.Join("data", "badger"))
+	}
+	if got := displayDir(outside); got != outside {
+		t.Fatalf("工作目录外的展示路径 = %q，期望回退成绝对路径 %q", got, outside)
 	}
 }
 
