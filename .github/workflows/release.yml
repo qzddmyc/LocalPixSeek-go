@@ -1,0 +1,173 @@
+name: Release
+
+# 推送 v 开头的 tag 触发；也可以手动指定一个已存在的 tag 重新发布。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的 tag，例如 v1.0.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CGO_ENABLED: "0"
+
+jobs:
+  verify:
+    name: 校验
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 检查格式
+        shell: bash
+        run: |
+          set -euo pipefail
+          files="$(gofmt -l cmd internal web)"
+          if [ -n "$files" ]; then
+            echo "以下文件未按 gofmt 格式化："
+            echo "$files"
+            exit 1
+          fi
+
+      - name: 确认 tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          if [[ "$tag" != v* ]]; then
+            echo "tag 必须以 v 开头，当前为：$tag"
+            exit 1
+          fi
+          echo "本次发布版本：${tag#v}"
+
+      - name: 静态检查
+        run: go vet ./...
+
+      - name: 单元测试
+        run: go test -count=1 ./...
+
+  build:
+    name: 构建 ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
+          - { goos: darwin, goarch: arm64 }
+          - { goos: windows, goarch: amd64 }
+          - { goos: windows, goarch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 编译单文件可执行程序
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          version="${tag#v}"
+          ext=""
+          if [ "$GOOS" = "windows" ]; then
+            ext=".exe"
+          fi
+          out="localpixseek_${version}_${GOOS}_${GOARCH}${ext}"
+          mkdir -p dist
+          go build -trimpath -ldflags="-s -w -buildid=" -o "dist/${out}" ./cmd/server
+          ls -lh "dist/${out}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/
+          retention-days: 7
+
+  release:
+    name: 发布
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 生成 SHA-256 校验和
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          ls -l
+          sha256sum localpixseek_* > checksums.txt
+          cat checksums.txt
+
+      # 发布说明直接取 tag 的附注原文；tag 没写附注时交给 GitHub 自动生成。
+      - name: 发布到 GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+
+          # 轻量 tag 的 %(contents) 只会吐出提交说明，所以先确认是附注 tag
+          if [ "$(git cat-file -t "$tag")" = "tag" ]; then
+            git tag -l --format='%(contents)' "$tag" > notes.md
+          fi
+          if [ -s notes.md ]; then
+            echo "发布说明使用 tag 附注："
+            notes=(--notes-file notes.md)
+          else
+            echo "tag 没有附注，发布说明改为自动生成"
+            rm -f notes.md
+            notes=(--generate-notes)
+          fi
+
+          assets=(dist/checksums.txt)
+          for f in dist/localpixseek_*; do
+            assets+=("$f")
+          done
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release 已存在，更新说明并覆盖产物"
+            if [ "${notes[0]}" = "--notes-file" ]; then
+              gh release edit "$tag" "${notes[@]}"
+            fi
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" "${notes[@]}" --verify-tag
+          fi

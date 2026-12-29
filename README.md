@@ -2,7 +2,7 @@
 
 本地以图搜图 / 以文搜图服务，Go 单文件可执行版。
 
-由 [LocalPixSeek-static_web](https://github.com/qzddmyc/LocalPixSeek-static_web)（纯前端 IndexedDB 版）改写而来：
+由 [LocalPixSeek-static_web](https://github.com/qzddmyc/LocalPixSeek-static_web) 改写而来：
 向量计算从浏览器搬到服务端，存储从 IndexedDB 换成一个 Badger 库，前端页面用 `go:embed` 编进二进制。
 
 ## 启动
@@ -38,6 +38,7 @@ go build -o localpixseek.exe ./cmd/server
 
 ```
 .
+├── .github/workflows/
 ├── cmd/server/main.go        HTTP 路由、请求解析、静态资源托管
 ├── internal/pixseek/
 │   ├── encoder.go            图片 → 80 维 Lab 直方图向量 → int8 base64
@@ -153,3 +154,16 @@ Badger 打开时会按选项值预先占位 value log 与 memtable 文件，实�
 go vet ./...
 go test ./...
 ```
+
+## 发布
+
+推送 `v` 开头的附注 tag 即触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)：
+先跑格式检查、`go vet`、单元测试，再交叉编译 linux / darwin / windows × amd64 / arm64 六个单文件二进制，
+附上 `checksums.txt` 发布到 GitHub Release。
+
+```bash
+git tag -a v0.1.0 -m "首个版本" -m "- 一句话说明这次改了什么"
+git push origin v0.1.0
+```
+
+tag 的附注正文会原样作为 Release 说明，所以版本变化写在附注里就够了；没写附注的轻量 tag 则回退成 GitHub 自动生成的说明。
